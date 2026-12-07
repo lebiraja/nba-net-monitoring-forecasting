@@ -21,3 +21,11 @@ Grafana reads the database; control is by CLI. An LLM alert explanation is stret
 ## D5 - 2026-12-07 - Build xenoeye from a pinned commit
 There is no image published by the xenoeye author that we could identify. Upstream's compose file points at
 `nerosketch/xenoeye`, kept as fallback.
+
+## D6 - 2026-12-07 - Custom FastAPI + React web dashboard as primary UI (overrides D4)
+Grafana alone cannot cleanly show our custom forecast uncertainty band, interactive replay controls (start with
+speed, stop, reset), and plain-English "Link full in about N min" / evaluation comparison story. We added a
+FastAPI + React + TypeScript + Tailwind + ECharts web app (`netmon/web/app.py`, `web/`, port 8088) built in a
+multi-stage Dockerfile (`docker/web.Dockerfile`) with offline bundled `@fontsource-variable/*` fonts. This
+overrides the "No HTTP API" part of D4; Grafana stays as a secondary database-backed view and LLM alert
+explanations remain stretch.

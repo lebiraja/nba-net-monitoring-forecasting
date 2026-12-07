@@ -1,0 +1,10 @@
+{
+  "run_id": "tiny-0",
+  "seed": 0,
+  "scenario": "tiny",
+  "link_id": "uplink-sim",
+  "interval_s": 60,
+  "capacity_bps": 100000000.0,
+  "test_start": "2026-01-03T00:00:00Z",
+  "synthetic": true
+}
