@@ -1,13 +1,13 @@
-# Lab manual (outline)
-
-Draft written before the build. Every command must be run and corrected on D5.
+# Lab manual
 
 ## Setup
 Needs Linux, Docker with Compose, about 3 GB free RAM, internet for the first image pull.
 1. Clone, `cp .env.example .env`, set the passwords and the SNMP community.
-2. `docker compose up -d`, wait until `docker compose ps` shows healthy.
-3. `docker compose --profile live up -d`.
-4. Grafana at http://localhost:3000.
+2. `docker compose up -d --build --wait`
+3. Web app at http://localhost:8088. Grafana at http://localhost:3000 (login from `.env`).
+4. For the live path: `docker compose --profile live up -d --build --wait`, then
+   `docker compose --profile live run --rm loadgen` (about 6 minutes).
+5. Stop: `docker compose --profile live down` (add `-v` to erase all data).
 
 All replay data is generated. Do not point any tool here at a network you are not authorised to monitor.
 
@@ -21,6 +21,29 @@ All replay data is generated. Do not point any tool here at a network you are no
 | 4 | Forecast and anomaly | Replay the demo scenario | Note raise times and predicted ETA per method; explain one false or missed alarm |
 | 5 | Threshold trade-off | Evaluate thresholds 80% and 90% | Table of lead time against false alarms per day; which would you deploy and why |
 | 6 | Break the model | Generate with `--noise-scale 2` and evaluate | How do the metrics change; what would real traffic do that the generator does not |
+
+## Commands
+
+Exercise 1 (interface 2 is `eth0`; check with the first walk):
+
+```bash
+docker compose --profile live exec poller sh -c 'snmpwalk -v2c -c "$SNMP_COMMUNITY" -On vnode 1.3.6.1.2.1.31.1.1.1.1'
+docker compose --profile live exec poller sh -c 'snmpget -v2c -c "$SNMP_COMMUNITY" -On vnode 1.3.6.1.2.1.31.1.1.1.10.2'
+```
+
+Exercises 2 and 3 (SQL prompt):
+
+```bash
+docker compose exec timescaledb sh -c 'psql -U "$POSTGRES_USER" -d "$POSTGRES_DB"'
+```
+
+Exercises 5 and 6 (output goes to the gitignored `data/` folder; use `--noise-scale 1` for the baseline):
+
+```bash
+docker compose run --rm --no-deps sim sh -c 'python -m netmon.sim generate --scenario eval --seed 3 \
+  --noise-scale 2 --out data/noise/eval-3 && python -m netmon.analytics.evaluate --data data/noise/eval-3 \
+  --out data/noise/results && cat data/noise/results/eval_report.md'
+```
 
 Viva questions: Why can no method warn long before a sudden step? Why tune and test on different seeds? Why
 is a median-based slope used? What does clipping at link capacity do to forecast error?

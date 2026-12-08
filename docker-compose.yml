@@ -1,0 +1,185 @@
+services:
+  timescaledb:
+    image: timescale/timescaledb:2.17.2-pg16
+    mem_limit: 768m
+    env_file: .env
+    environment:
+      BRAIN_API_KEY: ""
+    volumes:
+      - dbdata:/var/lib/postgresql/data
+      - ./db/init/001_schema.sql:/docker-entrypoint-initdb.d/100_schema.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $$POSTGRES_USER -d $$POSTGRES_DB"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  grafana:
+    image: grafana/grafana:11.4.0
+    ports:
+      - "127.0.0.1:3000:3000"
+    mem_limit: 384m
+    env_file: .env
+    environment:
+      BRAIN_API_KEY: ""
+      GF_AUTH_ANONYMOUS_ENABLED: "true"
+      GF_AUTH_ANONYMOUS_ORG_ROLE: Viewer
+      GF_DASHBOARDS_MIN_REFRESH_INTERVAL: "1s"
+    volumes:
+      - ./grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./grafana/dashboards:/var/lib/grafana/dashboards:ro
+    depends_on:
+      timescaledb:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://localhost:3000/api/health >/dev/null 2>&1 || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  analyzer:
+    build:
+      context: .
+      dockerfile: docker/app.Dockerfile
+    image: netmon-app:latest
+    command: ["python", "-m", "netmon.analytics.service"]
+    mem_limit: 256m
+    env_file: .env
+    environment:
+      BRAIN_API_KEY: ""
+    volumes:
+      - ./:/app
+    depends_on:
+      timescaledb:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-c", "import os, time; assert time.time() - os.path.getmtime('/tmp/heartbeat') < 30"]
+      interval: 10s
+      timeout: 5s
+      retries: 3
+
+  web:
+    build:
+      context: .
+      dockerfile: docker/web.Dockerfile
+    ports:
+      - "127.0.0.1:8088:8088"
+    mem_limit: 384m
+    env_file: .env
+    environment:
+      BRAIN_API_KEY: ""
+    volumes:
+      - ./:/app
+    depends_on:
+      timescaledb:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8088/api/health')"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  sim:
+    build:
+      context: .
+      dockerfile: docker/app.Dockerfile
+    image: netmon-app:latest
+    profiles: ["tools"]
+    mem_limit: 256m
+    env_file: .env
+    environment:
+      BRAIN_API_KEY: ""
+    volumes:
+      - ./:/app
+    depends_on:
+      timescaledb:
+        condition: service_healthy
+
+  xenoeye:
+    build:
+      context: .
+      dockerfile: docker/xenoeye.Dockerfile
+    profiles: ["live"]
+    mem_limit: 384m
+    env_file: .env
+    environment:
+      BRAIN_API_KEY: ""
+    volumes:
+      - ./live/xenoeye/xenoeye.conf:/etc/xenoeye/xenoeye.conf:ro
+      - ./live/xenoeye/devices.conf:/etc/xenoeye/devices.conf:ro
+      - ./live/xenoeye/mo:/var/lib/xenoeye/mo:ro
+      - ./live/xenoeye/export.sh:/opt/export.sh:ro
+    depends_on:
+      timescaledb:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "grep -q ':0807 ' /proc/net/udp"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  vnode:
+    build:
+      context: .
+      dockerfile: docker/vnode.Dockerfile
+    image: netmon-vnode:latest
+    profiles: ["live"]
+    mem_limit: 128m
+    cap_add:
+      - NET_ADMIN
+      - NET_RAW
+    env_file: .env
+    environment:
+      BRAIN_API_KEY: ""
+    volumes:
+      - ./live/vnode:/opt/live:ro
+    command: ["/opt/live/entrypoint.sh"]
+    healthcheck:
+      test: ["CMD-SHELL", "pgrep snmpd && pgrep softflowd && pgrep iperf3"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  poller:
+    build:
+      context: .
+      dockerfile: docker/app.Dockerfile
+    image: netmon-app:latest
+    profiles: ["live"]
+    command: ["python", "-m", "netmon.live.poller"]
+    mem_limit: 128m
+    env_file: .env
+    environment:
+      BRAIN_API_KEY: ""
+    volumes:
+      - ./:/app
+    depends_on:
+      timescaledb:
+        condition: service_healthy
+      vnode:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-c", "import os, time; assert time.time() - os.path.getmtime('/tmp/heartbeat') < 30"]
+      interval: 10s
+      timeout: 5s
+      retries: 3
+
+  loadgen:
+    build:
+      context: .
+      dockerfile: docker/vnode.Dockerfile
+    image: netmon-vnode:latest
+    profiles: ["tools", "live"]
+    mem_limit: 64m
+    env_file: .env
+    environment:
+      BRAIN_API_KEY: ""
+    volumes:
+      - ./live/vnode:/opt/live:ro
+    command: ["/opt/live/ramp.sh"]
+    depends_on:
+      vnode:
+        condition: service_healthy
+
+volumes:
+  dbdata:

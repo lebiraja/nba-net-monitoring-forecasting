@@ -1,0 +1,27 @@
+synthetic:
+  interval_s: 60
+  window: 30
+  horizon: 60
+  level_window: 5
+  phi: 0.97
+  warn_confirm: 3
+  warn_clear: 5
+  min_util: 0.72
+  anomaly_z: 4.0
+  anomaly_confirm: 3
+  mad_floor: 0.03
+  forecast_horizons: [15, 30, 60]
+
+live:
+  interval_s: 15
+  window: 8
+  horizon: 16
+  level_window: 3
+  phi: 0.99
+  warn_confirm: 2
+  warn_clear: 4
+  min_util: 0.4
+  anomaly_z: 4.0
+  anomaly_confirm: 3
+  mad_floor: 0.05
+  forecast_horizons: [4, 8, 16]

@@ -1,6 +1,6 @@
 # Contracts
 
-Planned. There is no HTTP API of our own: Grafana reads the database, control is by command line.
+The FastAPI service (`netmon/web/app.py`, port 8088) serves the built React SPA and the HTTP JSON API below. Grafana stays as a secondary view reading TimescaleDB directly.
 
 ## Database schema (`db/init/001_schema.sql`)
 
@@ -55,6 +55,8 @@ CREATE TABLE forecasts (
   horizon     integer NOT NULL,             -- samples ahead
   target_time timestamptz NOT NULL,
   util_pred   double precision NOT NULL,
+  util_low    double precision,
+  util_high   double precision,
   PRIMARY KEY (run_id, link_id, method, horizon, made_at)
 );
 SELECT create_hypertable('forecasts','made_at');
@@ -153,6 +155,183 @@ live:      {interval_s: 15, window: 8, horizon: 16, level_window: 3, phi: 0.99, 
 ```
 
 `netmon/db.py`: `connect() -> psycopg.Connection`, `heartbeat(path="/tmp/heartbeat") -> None`.
+
+`netmon/sim/replay.py`:
+```python
+def run_replay(scenario: str, seed: int, speed: float, stop_event: threading.Event) -> None:
+    """Reset the run, load history, and stream test samples/flows/labels until done or stop_event is set."""
+```
+Called in a background daemon thread by `POST /api/replay/start` (tests monkeypatch `netmon.sim.replay.run_replay`).
+
+## HTTP API (`netmon/web/app.py`)
+
+All timestamps are ISO 8601 UTC strings (`YYYY-MM-DDTHH:MM:SSZ`).
+
+### `GET /api/health`
+```json
+{
+  "status": "ok",
+  "db": "ok",
+  "replay": {
+    "running": false,
+    "run_id": null,
+    "scenario": null,
+    "seed": null,
+    "speed": null,
+    "error": null
+  }
+}
+```
+`db` is `"ok"` or `"unavailable"`. Always returns HTTP 200 for container healthchecks.
+
+### `GET /api/runs`
+Lists runs ordered by `started_at DESC`.
+```json
+{
+  "runs": [
+    {
+      "run_id": "demo-7",
+      "source": "synthetic",
+      "seed": 7,
+      "replay_start": "2026-01-15T00:00:00Z",
+      "started_at": "2026-01-15T00:00:00Z",
+      "link_id": "uplink-sim",
+      "capacity_bps": 100000000.0,
+      "interval_s": 60,
+      "sample_count": 1440,
+      "latest_time": "2026-01-15T23:59:00Z"
+    }
+  ]
+}
+```
+
+### `GET /api/series`
+Query parameters: `run_id` (required), `link_id` (optional; defaults to `uplink-live` for `live` or `uplink-sim` for `synthetic`), `since` (optional ISO 8601 UTC), `include_history` (bool, default `false`; when `false` and `since` is omitted, synthetic runs start at `replay_start`), `limit` (int, default `2000`, max `20000`).
+
+Returns samples, latest forecast curve per method with uncertainty band (`util_low`, `util_high`), and ground-truth labels. Returns HTTP 404 if `run_id` does not exist.
+```json
+{
+  "run_id": "demo-7",
+  "link_id": "uplink-sim",
+  "source": "synthetic",
+  "synthetic": true,
+  "capacity_bps": 100000000.0,
+  "interval_s": 60,
+  "sat_threshold": 0.95,
+  "replay_start": "2026-01-15T00:00:00Z",
+  "samples": [
+    {
+      "time": "2026-01-15T14:00:00Z",
+      "util": 0.421,
+      "bps": 42100000.0
+    }
+  ],
+  "forecasts": {
+    "forecast": {
+      "made_at": "2026-01-15T14:30:00Z",
+      "points": [
+        {
+          "horizon": 15,
+          "target_time": "2026-01-15T14:45:00Z",
+          "util_pred": 0.72,
+          "util_low": 0.66,
+          "util_high": 0.78
+        }
+      ]
+    }
+  },
+  "labels": [
+    {
+      "kind": "ramp",
+      "start_time": "2026-01-15T14:00:00Z",
+      "end_time": "2026-01-15T15:20:00Z"
+    }
+  ]
+}
+```
+
+### `GET /api/alerts`
+Query parameters: `run_id` (required), `link_id` (optional).
+```json
+{
+  "run_id": "demo-7",
+  "alerts": [
+    {
+      "run_id": "demo-7",
+      "link_id": "uplink-sim",
+      "method": "forecast",
+      "kind": "saturation_warning",
+      "raised_at": "2026-01-15T14:42:00Z",
+      "cleared_at": null,
+      "eta": "2026-01-15T15:14:00Z",
+      "value": 0.68,
+      "detail": {}
+    }
+  ],
+  "by_method": {
+    "forecast": [],
+    "linear": [],
+    "thr80_1": [],
+    "thr80_5": [],
+    "thr90_1": [],
+    "thr90_5": [],
+    "robust_z": []
+  }
+}
+```
+
+### `GET /api/talkers`
+Query parameters: `run_id` (required), `minutes` (int, default `15`), `limit` (int, default `10`). Aggregates `uplink_flows` over `[as_of - minutes, as_of]` where `as_of` is the latest sample or flow timestamp for `run_id`.
+```json
+{
+  "run_id": "demo-7",
+  "window_minutes": 15,
+  "as_of": "2026-01-15T14:50:00Z",
+  "talkers": [
+    {
+      "src_host": "192.0.2.200",
+      "dst_host": "198.51.100.200",
+      "proto": 6,
+      "dst_port": 873,
+      "octets": 450000000,
+      "packets": 375000,
+      "share": 0.642
+    }
+  ]
+}
+```
+
+### `GET /api/params`
+Returns the frozen detector parameters from `config/params.yaml`, keyed by source (`synthetic`, `live`).
+
+### `GET /api/eval`
+Returns rows from `eval_results`.
+```json
+{
+  "synthetic": true,
+  "rows": [
+    {
+      "method": "forecast",
+      "metric": "median_lead_min",
+      "scope": "ramp",
+      "value": 24.0
+    }
+  ]
+}
+```
+
+### Replay control
+- `GET /api/replay/status` -> returns the `replay` object shown in `/api/health`.
+- `POST /api/replay/start` -> body `{"scenario": "demo", "seed": 7, "speed": 600.0}` (all optional; `scenario` is `"demo"` or `"eval"`, `speed` defaults to `REPLAY_SPEED`). Stops any running replay thread, then spawns a daemon thread calling `netmon.sim.replay.run_replay(scenario, seed, speed, stop_event)`. Returns the updated replay status JSON.
+- `POST /api/replay/stop` -> sets `stop_event` and joins briefly; returns the updated replay status JSON (`"running": false`).
+- `POST /api/replay/reset` -> optional body `{"run_id": "demo-7"}` (defaults to active/last `run_id` or `"demo-7"`). Stops any active replay, deletes `run_id` from `link_samples`, `uplink_flows`, `forecasts`, `alerts`, `labels`, `runs`, and returns:
+```json
+{
+  "reset": true,
+  "run_id": "demo-7",
+  "running": false
+}
+```
 
 ## Dataset directory (generator output, evaluator input)
 

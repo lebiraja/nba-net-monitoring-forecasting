@@ -11,4 +11,4 @@ __pycache__/
 node_modules/
 dist/
 *.log
-data/raw/
+data/
