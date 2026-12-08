@@ -2,9 +2,13 @@
 
 from __future__ import annotations
 
+import csv
+import logging
 import math
 import os
 import threading
+from contextlib import asynccontextmanager
+from dataclasses import asdict
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -16,7 +20,12 @@ from pydantic import BaseModel, Field
 
 import netmon.db as db_mod
 import netmon.sim.replay as replay_mod
+from netmon.config import load_params
 from netmon.contracts import SAT_THRESHOLD
+
+logger = logging.getLogger(__name__)
+REPO_ROOT = Path(__file__).resolve().parents[2]
+DEFAULT_EVAL_CSV = REPO_ROOT / "results" / "eval_metrics.csv"
 
 METHODS_ORDER = ("forecast", "linear", "thr80_1", "thr80_5", "thr90_1", "thr90_5", "robust_z")
 
@@ -32,10 +41,40 @@ def _iso_utc(dt: datetime | None) -> str | None:
 def _parse_iso(ts: str | None) -> datetime | None:
     if not ts:
         return None
-    dt = datetime.fromisoformat(ts.replace("Z", "+00:00"))
+    try:
+        dt = datetime.fromisoformat(ts.replace("Z", "+00:00"))
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=f"Invalid ISO timestamp: {ts}") from exc
     if dt.tzinfo is None:
         dt = dt.replace(tzinfo=UTC)
     return dt
+
+
+def _default_replay_speed() -> float:
+    raw = (os.environ.get("REPLAY_SPEED") or "").strip()
+    if not raw:
+        return 600.0
+    try:
+        val = float(raw)
+        if math.isfinite(val) and val > 0:
+            return val
+    except ValueError:
+        pass
+    return 600.0
+
+
+def _finite_float(val: Any) -> float | None:
+    if val is None:
+        return None
+    f = float(val)
+    return f if math.isfinite(f) else None
+
+
+def _connect_or_503():
+    try:
+        return db_mod.connect()
+    except Exception as exc:
+        raise HTTPException(status_code=503, detail="Database unavailable") from exc
 
 
 def _resolve_dist_dir() -> Path | None:
@@ -56,7 +95,7 @@ def _resolve_dist_dir() -> Path | None:
 class ReplayStartRequest(BaseModel):
     scenario: str = Field(default="demo", pattern="^(demo|eval)$")
     seed: int = Field(default=7, ge=0)
-    speed: float = Field(default_factory=lambda: float(os.environ.get("REPLAY_SPEED", "600")), gt=0.0)
+    speed: float = Field(default_factory=_default_replay_speed, gt=0.0, le=100000.0)
 
 
 class ReplayResetRequest(BaseModel):
@@ -112,6 +151,10 @@ class ReplayManager:
             self._stop_locked()
             return self._status_locked()
 
+    def clear_error(self) -> None:
+        with self._lock:
+            self.error = None
+
     def status(self) -> dict[str, Any]:
         with self._lock:
             return self._status_locked()
@@ -128,18 +171,52 @@ class ReplayManager:
         }
 
 
-def _estimate_spread(samples: list[dict[str, Any]]) -> float:
-    if len(samples) < 4:
-        return 0.05
-    diffs = sorted(abs(samples[i]["util"] - samples[i - 1]["util"]) for i in range(1, len(samples)))
-    recent = diffs[-min(30, len(diffs)) :]
-    recent_sorted = sorted(recent)
-    med = recent_sorted[len(recent_sorted) // 2]
-    return max(0.04, min(0.20, 2.0 * med + 0.02))
+def load_eval_csv_if_empty(csv_path: Path | None = None) -> int:
+    """Seed eval_results from results/eval_metrics.csv on startup when the table is empty."""
+    target = csv_path or Path(os.environ.get("NETMON_EVAL_CSV") or str(DEFAULT_EVAL_CSV))
+    if not target.is_file():
+        return 0
+
+    rows_to_insert: list[tuple[str, str, str, float | None]] = []
+    with target.open(encoding="utf-8", newline="") as f:
+        for row in csv.DictReader(f):
+            raw_val = (row.get("value") or "").strip()
+            val = float(raw_val) if raw_val != "" else None
+            rows_to_insert.append((row["method"], row["metric"], row["scope"], val))
+
+    if not rows_to_insert:
+        return 0
+
+    with db_mod.connect() as conn:
+        with conn.cursor() as cur:
+            cur.execute("SELECT COUNT(*) FROM eval_results")
+            count_row = cur.fetchone()
+            if count_row and int(count_row[0]) > 0:
+                return 0
+            cur.executemany(
+                """
+                INSERT INTO eval_results (method, metric, scope, value)
+                VALUES (%s, %s, %s, %s)
+                ON CONFLICT (method, metric, scope) DO NOTHING
+                """,
+                rows_to_insert,
+            )
+        conn.commit()
+    return len(rows_to_insert)
 
 
 def create_app() -> FastAPI:
-    app = FastAPI(title="netmon", version="0.1.0")
+    @asynccontextmanager
+    async def lifespan(_app: FastAPI):
+        try:
+            inserted = load_eval_csv_if_empty()
+            if inserted:
+                logger.info("Loaded %d evaluation rows from CSV into eval_results", inserted)
+        except Exception as exc:
+            logger.warning("Skipping startup eval_results preload: %s", exc)
+        yield
+
+    app = FastAPI(title="netmon", version="0.1.0", lifespan=lifespan)
     replay = ReplayManager()
     app.state.replay = replay
 
@@ -161,7 +238,7 @@ def create_app() -> FastAPI:
 
     @app.get("/api/runs")
     def api_runs() -> dict[str, Any]:
-        with db_mod.connect() as conn:
+        with _connect_or_503() as conn:
             with conn.cursor() as cur:
                 cur.execute(
                     """
@@ -188,7 +265,8 @@ def create_app() -> FastAPI:
                       ORDER BY sample_count DESC
                       LIMIT 1
                     ) s ON true
-                    LEFT JOIN links l ON l.link_id = s.link_id
+                    LEFT JOIN links l
+                      ON l.link_id = COALESCE(s.link_id, CASE WHEN r.source = 'live' THEN 'uplink-live' ELSE 'uplink-sim' END)
                     ORDER BY r.started_at DESC
                     """
                 )
@@ -219,7 +297,7 @@ def create_app() -> FastAPI:
         limit: int = Query(default=2000, ge=1, le=20000),
     ) -> dict[str, Any]:
         since_dt = _parse_iso(since)
-        with db_mod.connect() as conn:
+        with _connect_or_503() as conn:
             with conn.cursor() as cur:
                 cur.execute(
                     "SELECT source, replay_start FROM runs WHERE run_id = %s",
@@ -280,7 +358,6 @@ def create_app() -> FastAPI:
                     for r in sample_rows
                 ]
 
-                spread = _estimate_spread(samples)
                 cur.execute(
                     """
                     SELECT DISTINCT ON (method) method, made_at
@@ -295,7 +372,7 @@ def create_app() -> FastAPI:
                 for method, made_at in latest_forecasts:
                     cur.execute(
                         """
-                        SELECT horizon, target_time, util_pred
+                        SELECT horizon, target_time, util_pred, util_low, util_high
                         FROM forecasts
                         WHERE run_id = %s AND link_id = %s AND method = %s AND made_at = %s
                         ORDER BY horizon ASC
@@ -303,25 +380,25 @@ def create_app() -> FastAPI:
                         (run_id, resolved_link, method, made_at),
                     )
                     pts = cur.fetchall()
-                    min_h = min((int(p[0]) for p in pts), default=1)
-                    forecasts_out[method] = {
-                        "made_at": _iso_utc(made_at),
-                        "points": [
+                    points_out = []
+                    for p in pts:
+                        pred = float(p[2])
+                        raw_low = _finite_float(p[3])
+                        raw_high = _finite_float(p[4])
+                        low = pred if raw_low is None else max(0.0, min(raw_low, pred))
+                        high = pred if raw_high is None else min(1.0, max(raw_high, pred))
+                        points_out.append(
                             {
                                 "horizon": int(p[0]),
                                 "target_time": _iso_utc(p[1]),
-                                "util_pred": float(p[2]),
-                                "util_low": round(
-                                    max(0.0, float(p[2]) - spread * math.sqrt(max(1, int(p[0])) / max(1, min_h))),
-                                    6,
-                                ),
-                                "util_high": round(
-                                    min(1.0, float(p[2]) + spread * math.sqrt(max(1, int(p[0])) / max(1, min_h))),
-                                    6,
-                                ),
+                                "util_pred": pred,
+                                "util_low": round(low, 6),
+                                "util_high": round(high, 6),
                             }
-                            for p in pts
-                        ],
+                        )
+                    forecasts_out[method] = {
+                        "made_at": _iso_utc(made_at),
+                        "points": points_out,
                     }
 
                 cur.execute(
@@ -361,7 +438,7 @@ def create_app() -> FastAPI:
         run_id: str = Query(...),
         link_id: str | None = Query(default=None),
     ) -> dict[str, Any]:
-        with db_mod.connect() as conn:
+        with _connect_or_503() as conn:
             with conn.cursor() as cur:
                 if link_id:
                     cur.execute(
@@ -414,7 +491,7 @@ def create_app() -> FastAPI:
         minutes: int = Query(default=15, ge=1, le=1440),
         limit: int = Query(default=10, ge=1, le=100),
     ) -> dict[str, Any]:
-        with db_mod.connect() as conn:
+        with _connect_or_503() as conn:
             with conn.cursor() as cur:
                 cur.execute(
                     """
@@ -453,8 +530,17 @@ def create_app() -> FastAPI:
                     (run_id, window_start, as_of, limit),
                 )
                 rows = cur.fetchall()
+                cur.execute(
+                    """
+                    SELECT COALESCE(SUM(octets), 0)::bigint
+                    FROM uplink_flows
+                    WHERE run_id = %s AND time >= %s AND time <= %s
+                    """,
+                    (run_id, window_start, as_of),
+                )
+                total_row = cur.fetchone()
 
-        total_octets = sum(int(r[4] or 0) for r in rows)
+        total_octets = int(total_row[0] or 0) if total_row else sum(int(r[4] or 0) for r in rows)
         talkers = [
             {
                 "src_host": r[0],
@@ -474,9 +560,17 @@ def create_app() -> FastAPI:
             "talkers": talkers,
         }
 
+    @app.get("/api/params")
+    def api_params() -> dict[str, Any]:
+        params_path = str(REPO_ROOT / "config" / "params.yaml")
+        return {
+            "synthetic": asdict(load_params("synthetic", params_path)),
+            "live": asdict(load_params("live", params_path)),
+        }
+
     @app.get("/api/eval")
     def api_eval() -> dict[str, Any]:
-        with db_mod.connect() as conn:
+        with _connect_or_503() as conn:
             with conn.cursor() as cur:
                 cur.execute(
                     """
@@ -493,7 +587,7 @@ def create_app() -> FastAPI:
                     "method": r[0],
                     "metric": r[1],
                     "scope": r[2],
-                    "value": float(r[3]) if r[3] is not None else None,
+                    "value": _finite_float(r[3]),
                 }
                 for r in rows
             ],
@@ -515,8 +609,9 @@ def create_app() -> FastAPI:
     @app.post("/api/replay/reset")
     def api_replay_reset(req: ReplayResetRequest | None = None) -> dict[str, Any]:
         status = replay.stop()
+        replay.clear_error()
         target_run = (req.run_id if req and req.run_id else None) or status["run_id"] or "demo-7"
-        with db_mod.connect() as conn:
+        with _connect_or_503() as conn:
             with conn.cursor() as cur:
                 for table in ("link_samples", "uplink_flows", "forecasts", "alerts", "labels", "runs"):
                     cur.execute(f"DELETE FROM {table} WHERE run_id = %s", (target_run,))

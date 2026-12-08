@@ -55,6 +55,8 @@ CREATE TABLE forecasts (
   horizon     integer NOT NULL,             -- samples ahead
   target_time timestamptz NOT NULL,
   util_pred   double precision NOT NULL,
+  util_low    double precision,
+  util_high   double precision,
   PRIMARY KEY (run_id, link_id, method, horizon, made_at)
 );
 SELECT create_hypertable('forecasts','made_at');
@@ -298,6 +300,9 @@ Query parameters: `run_id` (required), `minutes` (int, default `15`), `limit` (i
   ]
 }
 ```
+
+### `GET /api/params`
+Returns the frozen detector parameters from `config/params.yaml`, keyed by source (`synthetic`, `live`).
 
 ### `GET /api/eval`
 Returns rows from `eval_results`.

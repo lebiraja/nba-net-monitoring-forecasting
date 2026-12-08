@@ -27,6 +27,8 @@ class Forecast:
     horizon: int
     util_pred: float
     method: str
+    util_low: float | None = None
+    util_high: float | None = None
 
 
 @dataclass(frozen=True)

@@ -16,6 +16,11 @@
 9. Public repo: no names, no college name, no secrets.
 10. Do not run anything from `upstream/`.
 
+## 2026-12-08 - Build merged
+State: working. Quick start in README. Open: record the backup video, repeat the live run twice more, walk the
+lab manual from a fresh clone, get faculty sign-off (BLOCKERS.md). The web bundle is one 1.3 MB chunk; harmless
+locally. Anomaly detection is off on the live path (no history).
+
 ## 2026-12-07 - Planning done
 State: documents only, nothing built. Start at docs/worker-tasks.md Phase 0. The two Phase 0 spikes (xenoeye
 build, SNMP counter freshness) decide whether the live path needs a fallback.

@@ -29,3 +29,22 @@ FastAPI + React + TypeScript + Tailwind + ECharts web app (`netmon/web/app.py`, 
 multi-stage Dockerfile (`docker/web.Dockerfile`) with offline bundled `@fontsource-variable/*` fonts. This
 overrides the "No HTTP API" part of D4; Grafana stays as a secondary database-backed view and LLM alert
 explanations remain stretch.
+
+## D7 - 2026-12-07 - Tune synthetic forecast parameters on seeds 0-9 only
+Evaluated candidate parameter sets exclusively on `data/tune/` (seeds 0-9, 70 test days, 40 ramps, 20 steps)
+while keeping `data/test/` (seeds 100-129) completely untouched. With the Phase 0 defaults (`phi: 0.99`,
+`min_util: 0.50`, `warn_clear: 10`), `forecast` achieved 34.5 min ramp median lead but suffered 0.57 false
+episodes/day (23.86 false alarm min/day) and 8.88 pp 60-min MAE (worse than persistence 8.46 pp) because
+near-undamped slopes extrapolated normal noise and benign ramps peaking at 0.75-0.88. Updating `synthetic`
+in `config/params.yaml` to `phi: 0.97`, `min_util: 0.72`, `warn_clear: 5` (keeping `window: 30`,
+`horizon: 60`, `level_window: 5`, `warn_confirm: 3`, and `robust_z` unchanged at `anomaly_z: 4.0`, which
+already achieved 100/100 anomaly detection and 0.00 false episodes/day) improved tuning performance to:
+40/40 ramps warned before onset (median 20.0 min, P25 12.8 min — ahead of all threshold baselines),
+0.40 false episodes/day, 8.9 false alarm min/day (-63%, lower than `thr80_5` and `thr90_1`), 0.69 precision,
+and `[3.91, 5.95, 8.05]` pp MAE across h15/h30/h60 (beating `linear` at all horizons and `persistence` at
+h60). Parameters frozen before generating seeds 100-129.
+
+## D8 - 2026-12-08 - Publish the test result as measured
+On seeds 100-129 the straight-line baseline warns earlier than our forecaster on ramps (22 vs 18 min median) and
+has lower error inside ramps, which tuning on seeds 0-9 did not predict. Parameters stay frozen; no re-tuning on
+test seeds. The project is presented as a comparison, not as a winning method.
